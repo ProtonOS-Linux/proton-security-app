@@ -15,9 +15,9 @@ publish = false
 
 [dependencies]
 chrono = "0.4.45"
-eframe = "0.37.0"
-egui = "0.37"
-egui_extras = { version = "0.37.0", features = ["svg", "image"] }
+eframe = "0.38.0"
+egui = "0.38"
+egui_extras = { version = "0.38.0", features = ["svg", "image"] }
 flate2 = "1.1.10"
 libc = "0.2.191"
 ksni = { version = "0.3.7", default-features = false, features = ["blocking", "async-io"] }
