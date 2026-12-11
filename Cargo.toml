@@ -24,7 +24,7 @@ ksni = { version = "0.3.7", default-features = false, features = ["blocking", "a
 resvg = "0.45.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
-walkdir = "2.5.0"
+walkdir = "3.0.0"
 
 [profile.release]
 opt-level = 3
