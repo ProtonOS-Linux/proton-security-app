@@ -311,15 +311,16 @@ ul{{margin:4px 0;padding-left:20px}} footer{{margin-top:32px;font-size:13px}}
     );
     o.push_str("</table>");
     if !hist.is_empty() {
-        o.push_str("<table><tr><th>Scan (last 30 days)</th><th>Files</th><th>Threats</th></tr>");
+        o.push_str("<table><tr><th>Scan (last 30 days)</th><th>Files</th><th>Threats</th><th>Result</th></tr>");
         for r in hist.iter().rev().take(30) {
             let _ = write!(
                 o,
-                "<tr><td>{} – {}</td><td>{}</td><td>{}</td></tr>",
+                "<tr><td>{} – {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
                 esc(&sys::fmt_time(r.finished_time())),
                 esc(&r.kind),
                 r.files,
-                r.threats.len()
+                r.threats.len(),
+                esc(&crate::page_av::history_result(r))
             );
         }
         o.push_str("</table>");
@@ -410,5 +411,7 @@ ul{{margin:4px 0;padding-left:20px}} footer{{margin-top:32px;font-size:13px}}
 
 /// Generate the report and write it to `path`.
 pub fn save(path: &std::path::Path) -> Result<(), String> {
-    std::fs::write(path, generate()).map_err(|e| format!("Could not save the report: {e}"))
+    // Only for the user: it lists accounts, devices and firewall rules.
+    crate::store::write_private(path, generate().as_bytes())
+        .map_err(|e| format!("Could not save the report: {e}"))
 }

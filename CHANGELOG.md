@@ -4,6 +4,40 @@ All notable changes to Proton Security are listed here, newest first.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.11] - 2026-12-30
+
+Fixes from a full code review of 0.4.10.
+
+### Security
+- **"Safe" is only said about files ClamAV really checked.** A download or USB file that couldn't be read, was too
+  big, or was left out because ClamAV was stopped is now reported as "could not be checked".
+- **Big files are checked.** ClamAV answers "OK" for files over its size limits without looking at them. Every scan
+  now checks files up to 2 GB and says when a file is too big. Before, quick, full and daily scans skipped files over
+  100 MB, and download checks skipped files over 512 MB (over 25 MB when the ClamAV daemon was running).
+- **Quarantine, Delete and Restore refuse links in every folder of the path**, so another account can't redirect
+  them to one of your own files by swapping a folder in `/tmp`. Restore never overwrites a file.
+- System tools, including `pkexec`, are only started from system folders, not from your personal `$PATH`.
+- The startup watch only ignores Proton Security's own tray entry, not everything that mentions its name, and
+  reports a switched-off program that is switched on again.
+- A file name that starts with `--` can no longer blank the text of a warning.
+- Recovery keys and reports are always saved readable only by you, also over an existing file. The recovery key
+  window has no Copy button anymore: KDE saves copied text in its clipboard history.
+- Disk passwords and recovery keys are overwritten in memory after use.
+- Lock and marker files never go to the shared `/tmp`.
+- Updated libraries, which fixes 7 known vulnerabilities in them.
+
+### Fixed
+- **The daily scan runs even if you download something every day.** One checked download used to count as the last
+  scan and postponed it.
+- A scan that ClamAV ends early is shown as "Did not finish", not as "No threats". Many ClamAV warnings no longer
+  end a scan early.
+- Protection history, quarantine list and settings no longer lose changes when the window and the tray save at the
+  same moment. A damaged list is kept aside instead of being overwritten.
+- When more than 500 files arrive at once, the rest are checked afterwards instead of being skipped.
+
+### Changed
+- Several USB drives are checked one after the other, to save memory.
+
 ## [0.4.10] - 2026-11-03
 
 Hardening and resource fixes from second-opinion reviews of the code. None of the findings was an exploitable

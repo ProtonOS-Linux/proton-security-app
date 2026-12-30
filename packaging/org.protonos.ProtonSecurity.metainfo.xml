@@ -72,6 +72,11 @@
     <binary>proton-security</binary>
   </provides>
   <releases>
+    <release version="0.4.11" date="2026-12-30" urgency="high">
+      <description>
+        <p>Security fixes from a full code review: files are only called safe when they were really checked, big files are checked too, the daily scan is no longer postponed by downloads, and Quarantine and Delete can't be redirected to another file.</p>
+      </description>
+    </release>
     <release version="0.4.10" date="2026-11-03">
       <description>
         <p>Security hardening from code reviews, a lighter App permissions page, and a clear message when a scan can't run.</p>

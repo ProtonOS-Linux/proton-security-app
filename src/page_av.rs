@@ -312,7 +312,7 @@ impl App {
             if p.phase == Phase::Done {
                 if let Some(r) = &p.result {
                     let msg = if let Some(why) = &r.problem {
-                        (false, format!("{} could not run. {why}", r.kind))
+                        (false, format!("{} did not finish. {why}", r.kind))
                     } else if r.cancelled {
                         (
                             false,
@@ -322,8 +322,10 @@ impl App {
                         (
                             true,
                             format!(
-                                "{} finished. No threats found in {} files.",
-                                r.kind, r.files
+                                "{} finished. No threats found in {} files.{}",
+                                r.kind,
+                                r.files,
+                                not_checked_text(r.errors)
                             ),
                         )
                     } else {
@@ -443,11 +445,12 @@ impl App {
                 Some(r) => ui::small(
                     ui,
                     format!(
-                        "Last scan: {} ({}, {} files scanned in {})",
+                        "Last scan: {} ({}, {} files scanned in {}).{}",
                         sys::fmt_time(r.finished_time()),
                         r.kind.to_lowercase(),
                         r.files,
-                        r.duration_text()
+                        r.duration_text(),
+                        not_checked_text(r.errors)
                     ),
                 ),
                 None => ui::small(
@@ -530,19 +533,7 @@ impl App {
                         ui.label(&r.kind);
                         ui.label(r.files.to_string());
                         ui.label(r.threats.len().to_string());
-                        let res = if r.cancelled {
-                            "Cancelled".to_string()
-                        } else if r.threats.is_empty() {
-                            "No threats".to_string()
-                        } else {
-                            let handled: Vec<String> =
-                                r.threats.iter().filter_map(|t| t.action.clone()).collect();
-                            if handled.len() == r.threats.len() {
-                                format!("Resolved ({})", handled.join(", "))
-                            } else {
-                                "Action needed".to_string()
-                            }
-                        };
+                        let res = history_result(r);
                         ui.label(res);
                         ui.end_row();
                     }
@@ -593,6 +584,35 @@ impl App {
             self.reload_av_files();
             crate::tray::poke_tray();
         }
+    }
+}
+
+/// " 3 files could not be checked…", or nothing when every file was checked.
+fn not_checked_text(n: u64) -> String {
+    match n {
+        0 => String::new(),
+        1 => " 1 file could not be checked completely (no access, or too big).".into(),
+        n => format!(" {n} files could not be checked completely (no access, or too big)."),
+    }
+}
+
+/// The "Result" column of the protection history. "No threats" is only said when the scan ran.
+pub fn history_result(r: &antivirus::ScanRecord) -> String {
+    if !r.threats.is_empty() {
+        let handled: Vec<String> = r.threats.iter().filter_map(|t| t.action.clone()).collect();
+        if handled.len() == r.threats.len() {
+            format!("Resolved ({})", handled.join(", "))
+        } else {
+            "Action needed".into()
+        }
+    } else if r.cancelled {
+        "Cancelled".into()
+    } else if r.problem.is_some() {
+        "Did not finish".into()
+    } else if r.errors > 0 {
+        format!("No threats, {} not checked", r.errors)
+    } else {
+        "No threats".into()
     }
 }
 

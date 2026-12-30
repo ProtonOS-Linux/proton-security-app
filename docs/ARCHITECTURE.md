@@ -31,6 +31,7 @@ src/
 │                      single-instance socket, command-line modes, --diagnose
 ├── ui.rs              Colors, line icons (inline SVG), status badges, cards, buttons, status shield
 ├── sys.rs             Small OS helpers: run a command, read a file, systemctl, dpkg, time formatting
+├── store.rs           Safe file handling: private files, lists shared by window and tray, acting on one exact file
 ├── settings.rs        Per-user settings (~/.config/proton-security/settings.json)
 ├── policy.rs          Company policy (/etc/proton-security/policy.conf)
 ├── admin.rs           Runs the pkexec helper on a thread and streams its output to the window

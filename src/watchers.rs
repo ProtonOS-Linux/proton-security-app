@@ -8,12 +8,12 @@
 //! - quick-scan USB drives and memory cards when they are opened
 //! - alert when a new USB keyboard, network adapter or drive is plugged in
 
-use crate::antivirus::{self, ScanRecord, Threat};
-use crate::{risk, sys};
+use crate::antivirus::{self, ScanRecord, Threat, Verdict};
+use crate::{risk, store, sys};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -202,6 +202,13 @@ fn arrival_roots(uid: u32, dirs: &UserDirs) -> Vec<Root> {
             }
         }
     }
+    // The real folders (Downloads may be a link to another drive): results then name the same
+    // path ClamAV prints, and Quarantine and Delete accept it (they refuse links).
+    for r in &mut roots {
+        if let Ok(real) = r.path.canonicalize() {
+            r.path = real;
+        }
+    }
     roots
 }
 
@@ -359,7 +366,10 @@ impl ArrivalWatcher {
         // Forget deleted files.
         self.known.retain(|p, _| now.contains_key(p));
         out.sort_by_key(|a| !a.risky);
-        out.truncate(MAX_BATCH);
+        // The rest wait for the next poll: forget them, so they are found again.
+        for a in out.split_off(out.len().min(MAX_BATCH)) {
+            self.known.remove(&a.path);
+        }
         out
     }
 }
@@ -517,36 +527,27 @@ pub fn dec_path(s: &str) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
-/// Save a value as JSON, readable only by the user, written to a temporary name and renamed so
-/// a crash never leaves a half-written file.
+/// Save a value as JSON, readable only by the user (see [`store::write_private`]).
 pub fn write_json<T: Serialize>(path: &Path, v: &T) {
-    use std::io::Write;
-    let Ok(text) = serde_json::to_string(v) else {
-        return;
-    };
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    let ok = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut f| f.write_all(text.as_bytes()))
-        .is_ok();
-    if ok {
-        let _ = std::fs::rename(&tmp, path);
-    } else {
-        let _ = std::fs::remove_file(&tmp);
+    if let Ok(text) = serde_json::to_vec(v)
+        && let Err(e) = store::write_private(path, &text)
+    {
+        eprintln!("Could not save {}: {e}", path.display());
     }
 }
 
-/// Result of a background scan.
+/// Result of a background scan. Every file sent to ClamAV ends up in exactly one of `clean`,
+/// `threats`, `unchecked` or `gone`, so "no threats" is never mistaken for "checked and safe".
 #[derive(Debug, Default)]
 pub struct ScanOutcome {
+    /// Files ClamAV checked completely and found nothing in.
+    pub clean: HashSet<PathBuf>,
     /// Threats found.
     pub threats: Vec<Threat>,
-    /// Files that could not be read or scanned.
-    pub errors: u64,
+    /// Files that could not be checked, or only in part (no access, too big, ClamAV stopped…).
+    pub unchecked: Vec<PathBuf>,
+    /// Files that were deleted or renamed before they could be checked.
+    pub gone: usize,
     /// The scan could not run at all (not installed, no definitions, …).
     pub failed: Option<String>,
 }
@@ -578,93 +579,124 @@ pub fn scan_files_with(files: &[PathBuf], priority: Priority) -> ScanOutcome {
     }
     let use_daemon =
         sys::systemctl_active("clamav-daemon.service") && sys::which("clamdscan").is_some();
-    let cmd = if use_daemon { "clamdscan" } else { "clamscan" };
-    let Some(exe) = sys::which(cmd) else {
+    if !use_daemon && sys::which("clamscan").is_none() {
         return ScanOutcome {
             failed: Some("ClamAV is not installed. Open Proton Security → Virus & threat protection to install it.".into()),
             ..Default::default()
         };
-    };
+    }
+    let mut outcome = ScanOutcome::default();
     let (unusual, plain): (Vec<&PathBuf>, Vec<&PathBuf>) =
         files.iter().partition(|f| antivirus::unusual_name(f));
-    let mut outcome = ScanOutcome::default();
-
-    if !plain.is_empty() {
-        let sent: HashSet<&Path> = plain.iter().map(|p| p.as_path()).collect();
-        let mut list = match antivirus::FileList::create() {
-            Ok(l) => l,
-            Err(e) => {
-                outcome.failed = Some(format!("Could not start the scan: {e}"));
-                return outcome;
-            }
-        };
-        for f in &plain {
-            let _ = list.push(f);
-        }
-        if let Err(e) = list.flush() {
-            outcome.failed = Some(format!("Could not start the scan: {e}"));
-            return outcome;
-        }
-        let mut args: Vec<String> = vec![
-            "--no-summary".into(),
-            "--stdout".into(),
-            format!("--file-list={}", list.path.to_string_lossy()),
-        ];
-        if use_daemon {
-            args.insert(0, "--fdpass".into());
-        } else {
-            // clamscan skips files over 100 MB by default, which would leave big installers
-            // (.AppImage, .iso) unchecked. Check files up to 2 GB, reading at most 512 MB of
-            // each. (clamd uses its own limits from /etc/clamav/clamd.conf.)
-            args.push("--max-filesize=2000M".into());
-            args.push("--max-scansize=512M".into());
-        }
-        let mut c = low_priority(&exe, priority);
-        let out = c
-            .args(&args)
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .output();
-        drop(list); // deletes the list file
-        let Ok(out) = out else {
-            outcome.failed = Some("ClamAV could not run.".into());
-            return outcome;
-        };
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let mut answered = 0;
-        for line in stdout.lines() {
-            match antivirus::parse_clam_line(line) {
-                // Only results about a file we actually sent count.
-                Some(antivirus::ClamLine::Found(p, sig)) if sent.contains(p.as_path()) => {
-                    outcome.threats.push(Threat::new(&p, sig));
-                    answered += 1;
-                }
-                Some(antivirus::ClamLine::Clean(p)) if sent.contains(p.as_path()) => answered += 1,
-                Some(antivirus::ClamLine::Failed) => outcome.errors += 1,
-                _ => {}
-            }
-        }
-        // Exit code: 0 clean, 1 virus found, 2 error. With 2 and nothing answered, the scan
-        // itself failed (no definitions, daemon down…).
-        if out.status.code() == Some(2) && answered == 0 && outcome.errors == 0 {
-            outcome.failed = Some(antivirus::explain_failure(&stderr));
-            return outcome;
+    // The daemon is fast but skips big files without saying so; those go to clamscan.
+    let (small, big): (Vec<&PathBuf>, Vec<&PathBuf>) = plain
+        .into_iter()
+        .partition(|f| use_daemon && antivirus::fits_daemon(f));
+    let mut why = None;
+    for (list, cmd) in [(&small, "clamdscan"), (&big, "clamscan")] {
+        if !list.is_empty()
+            && let Err(e) = scan_list(list, &sys::tool(cmd), priority, &mut outcome)
+        {
+            why = Some(e);
         }
     }
-
-    for (i, f) in unusual.iter().enumerate() {
-        if i >= antivirus::MAX_UNUSUAL {
-            outcome.errors += (unusual.len() - i) as u64;
-            break;
-        }
+    for f in unusual.iter().take(antivirus::MAX_UNUSUAL) {
         match antivirus::scan_via_stdin(f, use_daemon) {
-            Ok(Some(sig)) => outcome.threats.push(Threat::new(f, sig)),
-            Ok(None) => {}
-            Err(_) => outcome.errors += 1,
+            Ok(Verdict::Found(sig)) => outcome.threats.push(Threat::new(f, sig)),
+            Ok(Verdict::Clean) => {
+                outcome.clean.insert(f.to_path_buf());
+            }
+            // Counted below, like every file without a clear answer.
+            Ok(Verdict::Partial) | Err(_) => {}
         }
     }
+    outcome.finish(files, why);
     outcome
+}
+
+impl ScanOutcome {
+    /// Work out which of the sent `files` got no clear answer. `why` is ClamAV's own error, used
+    /// when nothing was answered at all.
+    fn finish(&mut self, files: &[PathBuf], why: Option<String>) {
+        let found: HashSet<PathBuf> = self.threats.iter().map(|t| t.fs_path()).collect();
+        for f in files {
+            if self.clean.contains(f) || found.contains(f) {
+                continue;
+            }
+            if std::fs::symlink_metadata(f).is_ok() {
+                self.unchecked.push(f.clone());
+            } else {
+                self.gone += 1;
+            }
+        }
+        // Nothing at all, although there was something to read: the scan itself failed (no
+        // definitions, daemon down…).
+        if self.clean.is_empty()
+            && self.threats.is_empty()
+            && self
+                .unchecked
+                .iter()
+                .any(|f| store::open_no_link(f).is_ok())
+        {
+            self.failed = why;
+        }
+    }
+}
+
+/// Check plain-named files with `exe` (`clamscan` or `clamdscan`), adding clean files and threats
+/// to `outcome`. `Err` explains why ClamAV failed; answers it gave before that still count.
+fn scan_list(
+    files: &[&PathBuf],
+    exe: &Path,
+    priority: Priority,
+    outcome: &mut ScanOutcome,
+) -> Result<(), String> {
+    let sent: HashSet<&Path> = files.iter().map(|p| p.as_path()).collect();
+    let mut list =
+        antivirus::FileList::create().map_err(|e| format!("Could not start the scan: {e}"))?;
+    for f in files {
+        list.push(f)
+            .map_err(|e| format!("Could not start the scan: {e}"))?;
+    }
+    list.flush()
+        .map_err(|e| format!("Could not start the scan: {e}"))?;
+    let mut c = low_priority(exe, priority);
+    c.args(["--no-summary", "--stdout"])
+        .arg(format!("--file-list={}", list.path.to_string_lossy()));
+    if exe.ends_with("clamdscan") {
+        c.arg("--fdpass");
+    } else {
+        c.args(antivirus::SCAN_LIMITS);
+    }
+    let out = c
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| "ClamAV could not run.".to_string())?;
+    drop(list); // deletes the list file
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        match antivirus::parse_clam_line(line) {
+            // Only results about a file we actually sent count.
+            Some(antivirus::ClamLine::Found(p, sig)) if sent.contains(p.as_path()) => {
+                outcome.threats.push(Threat::new(&p, sig));
+            }
+            Some(antivirus::ClamLine::Clean(p)) if sent.contains(p.as_path()) => {
+                outcome.clean.insert(p);
+            }
+            _ => {}
+        }
+    }
+    // Exit code: 0 clean, 1 virus found, 2 error; none when ClamAV was killed.
+    match out.status.code() {
+        Some(0 | 1) => Ok(()),
+        Some(_) => Err(antivirus::explain_failure(&String::from_utf8_lossy(
+            &out.stderr,
+        ))),
+        None => Err(
+            "ClamAV was stopped before it finished. The computer may have run out of memory."
+                .into(),
+        ),
+    }
 }
 
 /// A command that runs `exe` with lower CPU (`nice`) and disk (`ionice`) priority, using
@@ -674,15 +706,15 @@ fn low_priority(exe: &Path, priority: Priority) -> Command {
         Priority::Background => ("15", &["-c", "2", "-n", "7"]),
         Priority::Idle => ("19", &["-c", "3"]),
     };
-    let mut c = if sys::which("ionice").is_some() {
-        let mut c = Command::new("ionice");
+    let mut c = if let Some(ionice) = sys::which("ionice") {
+        let mut c = Command::new(ionice);
         c.args(io);
-        if sys::which("nice").is_some() {
-            c.args(["nice", "-n", nice]);
+        if let Some(n) = sys::which("nice") {
+            c.arg(n).args(["-n", nice]);
         }
         c
-    } else if sys::which("nice").is_some() {
-        let mut c = Command::new("nice");
+    } else if let Some(n) = sys::which("nice") {
+        let mut c = Command::new(n);
         c.args(["-n", nice]);
         c
     } else {
@@ -703,24 +735,22 @@ pub fn file_name(p: &str) -> String {
 }
 
 /// Save a background scan to the protection history.
-pub fn record_scan(kind: &str, targets: Vec<String>, files: u64, outcome: &ScanOutcome) {
+pub fn record_scan(kind: &str, targets: Vec<String>, outcome: &ScanOutcome) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let mut h = antivirus::load_history();
-    h.push(ScanRecord {
+    antivirus::add_record(ScanRecord {
         kind: kind.into(),
         started: now,
         finished: now,
-        files,
-        errors: outcome.errors,
+        files: (outcome.clean.len() + outcome.threats.len()) as u64,
+        errors: outcome.unchecked.len() as u64,
         cancelled: false,
         targets,
         threats: outcome.threats.clone(),
         problem: outcome.failed.clone(),
     });
-    antivirus::save_history(&h);
 }
 
 // ------------------------------------------------------------------ USB drives
@@ -1085,6 +1115,58 @@ mod tests {
         assert_eq!(r.files, vec![("u:/a".to_string(), 6 * day)]);
         r.forget(&[PathBuf::from("/a")]);
         assert!(r.files.is_empty());
+    }
+
+    /// A stand-in for ClamAV: a script that gets the scan list as `$list`.
+    fn fake_clamav(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let f = dir.join("clamscan");
+        let text = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do case $a in --file-list=*) list=${{a#*=}};; esac; done\n{body}\n"
+        );
+        std::fs::write(&f, text).unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        f
+    }
+
+    /// "Clean" must mean that ClamAV said so (review 2026-12-30, S1).
+    #[test]
+    fn only_answered_files_are_clean() {
+        let _turn = antivirus::LIST_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let d = std::env::temp_dir().join(format!("ps-answers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let file = |n: &str| {
+            std::fs::write(d.join(n), "x").unwrap();
+            d.join(n)
+        };
+        let files = vec![file("ok"), file("denied"), file("big"), d.join("deleted")];
+        let sent: Vec<&PathBuf> = files.iter().collect();
+
+        let exe = fake_clamav(
+            &d,
+            &format!(
+                "echo '{0}/ok: OK'; echo '{0}/denied: Access denied'; echo '{0}/big: Heuristics.Limits.Exceeded.MaxFileSize FOUND'; echo '/not/sent: OK'; exit 2",
+                d.display()
+            ),
+        );
+        let mut out = ScanOutcome::default();
+        let why = scan_list(&sent, &exe, Priority::Background, &mut out).err();
+        out.finish(&files, why);
+        assert_eq!(out.clean, HashSet::from([d.join("ok")]));
+        assert_eq!(out.unchecked, [d.join("denied"), d.join("big")]);
+        assert!(out.threats.is_empty() && out.failed.is_none());
+        assert_eq!(out.gone, 1);
+
+        // Killed before it answered anything (no memory left).
+        let exe = fake_clamav(&d, "kill -9 $$");
+        let mut out = ScanOutcome::default();
+        let why = scan_list(&sent, &exe, Priority::Background, &mut out).err();
+        out.finish(&files, why);
+        assert!(out.clean.is_empty() && out.failed.is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

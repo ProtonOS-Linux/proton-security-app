@@ -6,10 +6,11 @@
 //! names: one for everyday fixes and one for commands that lower protection (see
 //! [`PROTECTED_COMMANDS`]).
 
-use crate::sys::{Shared, shared};
+use crate::sys::{self, Shared, shared};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Where the Debian package installs the helper script for everyday fixes. The polkit policy
 /// (`packaging/org.protonos.security.policy`) names this exact path and remembers the password
@@ -133,9 +134,11 @@ pub fn spawn(title: &str, args: &[&str], visible: bool, ctx: &egui::Context) -> 
 pub const SECRET_PREFIX: &str = "RECOVERY-KEY:";
 
 /// What the log window shows for a line of the helper's output: secret lines (see
-/// [`SECRET_PREFIX`]) are replaced, wherever in the line the prefix appears.
-fn log_line(line: String) -> String {
+/// [`SECRET_PREFIX`]) are replaced, wherever in the line the prefix appears, and overwritten in
+/// memory.
+fn log_line(mut line: String) -> String {
     if line.contains(SECRET_PREFIX) {
+        line.zeroize();
         "(The recovery key is shown in its own window.)".into()
     } else {
         line
@@ -143,11 +146,12 @@ fn log_line(line: String) -> String {
 }
 
 /// Like `spawn`, but writes `input` (e.g. a disk password) to the helper's
-/// standard input. Secrets never appear on the command line.
+/// standard input. Secrets never appear on the command line; `input` is overwritten in memory once
+/// it has been sent.
 pub fn spawn_with_input(
     title: &str,
     args: &[&str],
-    input: Option<String>,
+    input: Option<Zeroizing<String>>,
     visible: bool,
     ctx: &egui::Context,
 ) -> AdminTask {
@@ -161,7 +165,8 @@ pub fn spawn_with_input(
         let (log, stdout_buf, state, ctx) =
             (log.clone(), stdout_buf.clone(), state.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let child = Command::new("pkexec")
+            // By its full path, never through $PATH: it receives the disk password.
+            let child = Command::new(sys::tool("pkexec"))
                 .arg(&helper)
                 .args(&args)
                 .stdin(if input.is_some() {

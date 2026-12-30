@@ -277,13 +277,30 @@ impl Change {
 struct DesktopInfo {
     /// `Name=`.
     name: Option<String>,
-    /// `Exec=`.
-    exec: Option<String>,
-    /// `Hidden=true` or `X-GNOME-Autostart-enabled=false`: switched off.
+    /// Every `Exec=` line. There should be one; KDE uses the last.
+    exec: Vec<String>,
+    /// `Hidden=true`: switched off. (`X-GNOME-Autostart-enabled=false` isn't looked at, because
+    /// KDE starts such a program anyway.)
     disabled: bool,
 }
 
-/// Read the main group of a `.desktop` file.
+impl DesktopInfo {
+    /// The command KDE runs.
+    fn command(&self) -> Option<&str> {
+        self.exec.last().map(String::as_str)
+    }
+    /// Starts our own tray and nothing else. The whole command must match: a name that only
+    /// contains "proton-security" proves nothing.
+    fn is_our_tray(&self) -> bool {
+        matches!(
+            self.exec.as_slice(),
+            [one] if one == "proton-security --tray" || one == "/usr/bin/proton-security --tray"
+        )
+    }
+}
+
+/// Read the main group of a `.desktop` file, the way KDE does: spaces around `=` are allowed, the
+/// last value of a key wins, and `Exec[$e]=` is the same key as `Exec=`.
 fn desktop_info(text: &str) -> DesktopInfo {
     let mut d = DesktopInfo::default();
     let mut in_main = false;
@@ -293,17 +310,16 @@ fn desktop_info(text: &str) -> DesktopInfo {
             in_main = l == "[Desktop Entry]";
             continue;
         }
-        if !in_main {
+        let Some((key, value)) = l.split_once('=').filter(|_| in_main) else {
             continue;
-        }
-        if let Some(v) = l.strip_prefix("Name=") {
-            d.name.get_or_insert_with(|| v.to_string());
-        } else if let Some(v) = l.strip_prefix("Exec=") {
-            d.exec.get_or_insert_with(|| v.to_string());
-        } else if l.eq_ignore_ascii_case("Hidden=true")
-            || l.eq_ignore_ascii_case("X-GNOME-Autostart-enabled=false")
-        {
-            d.disabled = true;
+        };
+        let key = key.split("[$").next().unwrap_or(key).trim();
+        let value = value.trim();
+        match key {
+            "Name" => d.name = Some(value.to_string()),
+            "Exec" => d.exec.push(value.to_string()),
+            "Hidden" => d.disabled = value.eq_ignore_ascii_case("true"),
+            _ => {}
         }
     }
     d
@@ -519,7 +535,11 @@ impl StartupWatcher {
             let old = self.base.get(&k).cloned();
             let text = text_of(&path, &e);
             if let Some(t) = &text {
-                e.lines = line_hashes(t);
+                // Nothing is remembered about a switched-off sign-in program, so switching it on
+                // later (by changing or removing the `Hidden` line) counts as a new program.
+                let off =
+                    path.extension().is_some_and(|x| x == "desktop") && desktop_info(t).disabled;
+                e.lines = if off { vec![] } else { line_hashes(t) };
             }
             // Lines that weren't there before (all lines for a new file).
             let old_lines: HashSet<u64> = old
@@ -544,9 +564,7 @@ impl StartupWatcher {
                 // Saved again, or lines removed: nothing new can run.
                 continue;
             }
-            if let Some(c) = self.describe(&path, kind, old.is_none(), &added_text) {
-                changes.push(c);
-            }
+            changes.push(self.describe(&path, kind, old.is_none(), &added_text));
         }
         let before = self.base.len();
         self.base.retain(|k, _| current.contains_key(k));
@@ -557,13 +575,7 @@ impl StartupWatcher {
     }
 
     /// Work out what a changed item means. `added_text` holds its new lines.
-    fn describe(
-        &self,
-        path: &Path,
-        kind: Kind,
-        added: bool,
-        added_text: &[&str],
-    ) -> Option<Change> {
+    fn describe(&self, path: &Path, kind: Kind, added: bool, added_text: &[&str]) -> Change {
         let file_name = path
             .file_name()
             .map(|n| short(&n.to_string_lossy()))
@@ -590,25 +602,23 @@ impl StartupWatcher {
                 if let Some(n) = &d.name {
                     c.name = short(n);
                 }
-                c.runs = d.exec.as_deref().and_then(program_of);
-                // Our own tray, or a sign-in program that was switched off: nothing to say.
-                let ours = d
-                    .exec
-                    .as_deref()
-                    .is_some_and(|e| e.contains("proton-security"));
-                if d.disabled || ours {
-                    return None;
+                c.runs = d.command().and_then(program_of);
+                // Our own tray, or a sign-in program that was switched off: nothing to say, but
+                // ClamAV still looks at the file.
+                if d.disabled || d.is_our_tray() {
+                    return c;
                 }
                 c.suspicious = d
                     .exec
-                    .as_deref()
-                    .and_then(|e| suspicious_exec(e, &self.home, &self.downloads));
-                // A sign-in program that is new or now runs something else.
+                    .iter()
+                    .find_map(|e| suspicious_exec(e, &self.home, &self.downloads));
+                // A sign-in program that is new, runs something else now, or was switched on.
                 c.report = kind == Kind::Autostart
                     && (added
-                        || added_text
-                            .iter()
-                            .any(|l| l.trim_start().starts_with("Exec")));
+                        || added_text.iter().any(|l| {
+                            let l = l.trim_start();
+                            l.starts_with("Exec") || l.starts_with("Hidden")
+                        }));
             }
             Kind::Service => {
                 let link = std::fs::read_link(path).ok();
@@ -648,7 +658,7 @@ impl StartupWatcher {
                 c.report = kind == Kind::Autostart && added;
             }
         }
-        Some(c)
+        c
     }
 }
 
@@ -746,12 +756,54 @@ mod tests {
     }
 
     #[test]
+    fn only_our_own_tray_is_ignored() {
+        let h = home("ours");
+        let mut w = watcher(&h);
+        let entry = |exec: &str| format!("[Desktop Entry]\nName=A\nExec={exec}\n");
+        for (file, exec) in [
+            ("tray.desktop", "proton-security --tray"),
+            ("fake1.desktop", "/tmp/evil proton-security"),
+            ("fake2.desktop", "/home/x/.proton-security/run"),
+            ("fake3.desktop", "proton-security --tray; /tmp/evil"),
+        ] {
+            std::fs::write(h.join(".config/autostart").join(file), entry(exec)).unwrap();
+        }
+        let ch = settle(&mut w);
+        // All four are checked by ClamAV, and everything except our tray is reported.
+        assert_eq!(ch.len(), 4);
+        for c in &ch {
+            let ours = c.path.ends_with("tray.desktop");
+            assert_eq!(c.message(None).is_none(), ours, "{c:?}");
+        }
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
+    fn switching_on_a_hidden_program_is_reported() {
+        let h = home("hidden");
+        let mut w = watcher(&h);
+        let f = h.join(".config/autostart/x.desktop");
+        std::fs::write(&f, "[Desktop Entry]\nName=X\nExec=/opt/x\nHidden=true\n").unwrap();
+        assert!(settle(&mut w).iter().all(|c| c.message(None).is_none()));
+        // The line is only removed; nothing is added.
+        std::fs::write(&f, "[Desktop Entry]\nName=X\nExec=/opt/x\n").unwrap();
+        assert!(settle(&mut w).iter().any(|c| c.message(None).is_some()));
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
+    #[test]
     fn desktop_parsing() {
         let d = desktop_info(
             "[Desktop Entry]\nName=A\nExec=a %u\n[Desktop Action x]\nName=B\nExec=b\n",
         );
         assert_eq!(d.name.as_deref(), Some("A"));
-        assert_eq!(d.exec.as_deref(), Some("a %u"));
+        assert_eq!(d.command(), Some("a %u"));
+        // KDE runs the last command, whatever the first one says.
+        let d = desktop_info(
+            "[Desktop Entry]\nExec=proton-security --tray\nExec[$e] = /tmp/x\nHidden = true\n",
+        );
+        assert_eq!(d.command(), Some("/tmp/x"));
+        assert!(!d.is_our_tray() && d.disabled);
         assert_eq!(
             unit_exec("[Service]\nExecStart=-/usr/bin/foo --x\n").as_deref(),
             Some("/usr/bin/foo --x")

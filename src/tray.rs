@@ -9,7 +9,7 @@
 
 use crate::checks::{self, Level};
 use crate::policy::{self, Forced};
-use crate::{antivirus, settings, startup, sys, watchers};
+use crate::{antivirus, settings, startup, store, sys, watchers};
 use ksni::blocking::TrayMethods;
 use std::path::PathBuf;
 use std::process::Command;
@@ -242,18 +242,10 @@ impl ksni::Tray for Tray {
 
 // ------------------------------------------------------------------ helpers
 
-/// `$XDG_RUNTIME_DIR` (`/run/user/<uid>`, private to the user), where the lock and marker files
-/// live.
-fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-}
-
 /// File the main window touches after it changes something, so the tray
 /// re-checks right away.
 pub fn status_marker() -> PathBuf {
-    runtime_dir().join("proton-security.changed")
+    sys::runtime_dir().join("proton-security.changed")
 }
 
 /// Tell the tray to re-check now (the window calls this after it changes something).
@@ -268,7 +260,7 @@ pub fn instance_lock(name: &str) -> Option<std::fs::File> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(runtime_dir().join(name))
+        .open(sys::runtime_dir().join(name))
         .ok()?;
     f.try_lock().ok()?;
     Some(f)
@@ -295,12 +287,14 @@ pub fn notify(summary: &str, body: &str) {
         return;
     }
     let ok = sys::which("notify-send").is_some()
-        && Command::new("notify-send")
+        && Command::new(sys::tool("notify-send"))
             .args([
                 "--app-name",
                 crate::APP_NAME,
                 "--icon",
                 "proton-security",
+                // Text after this is never read as an option, whatever a file is called.
+                "--",
                 summary,
                 body,
             ])
@@ -312,7 +306,7 @@ pub fn notify(summary: &str, body: &str) {
     }
     // Plain D-Bus notification (works on Plasma without extra packages).
     let sent = sys::which("gdbus").is_some()
-        && Command::new("gdbus")
+        && Command::new(sys::tool("gdbus"))
             .args([
                 "call",
                 "--session",
@@ -336,7 +330,7 @@ pub fn notify(summary: &str, body: &str) {
             .map(|s| s.success())
             .unwrap_or(false);
     if !sent && sys::which("kdialog").is_some() {
-        let _ = Command::new("kdialog")
+        let _ = Command::new(sys::tool("kdialog"))
             .args(["--title", summary, "--passivepopup", body, "15"])
             .spawn();
     }
@@ -352,9 +346,14 @@ fn fast_timer(d: Duration) -> Duration {
     d
 }
 
-/// Make text safe for a notification body: `&`, `<` and `>` escaped, at most 400 characters.
+/// Make text safe for a notification body: `&`, `<` and `>` escaped, at most 400 characters. Text
+/// that starts with `-` (a file called `--icon=x`) gets an invisible character in front, so none
+/// of the programs in [`notify`] takes it for an option and drops the warning.
 fn notify_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
+    if s.starts_with('-') {
+        out.push('\u{200B}');
+    }
     for (i, c) in s.chars().enumerate() {
         if i >= 400 {
             out.push('…');
@@ -403,7 +402,8 @@ fn on_low_battery() -> bool {
     low && !on_ac
 }
 
-/// Is the daily automatic scan due?
+/// Is the daily automatic scan due? Only quick and full scans count as the last scan; a checked
+/// download must not postpone it (see [`antivirus::ScanRecord::covers_computer`]).
 pub fn scheduled_scan_due() -> bool {
     let s = settings::load();
     if !policy::effective(s.daily_scan, policy::get().daily_scan)
@@ -654,12 +654,13 @@ pub fn run() -> i32 {
                     let exe = std::env::current_exe()
                         .unwrap_or_else(|_| PathBuf::from("proton-security"));
                     // Lowest CPU and disk priority so the scan doesn't slow the desktop.
-                    let mut cmd = if sys::which("ionice").is_some() {
-                        let mut c = Command::new("ionice");
-                        c.args(["-c", "3", "nice", "-n", "19"]).arg(&exe);
+                    let nice = sys::tool("nice");
+                    let mut cmd = if let Some(ionice) = sys::which("ionice") {
+                        let mut c = Command::new(ionice);
+                        c.args(["-c", "3"]).arg(nice).args(["-n", "19"]).arg(&exe);
                         c
                     } else {
-                        let mut c = Command::new("nice");
+                        let mut c = Command::new(nice);
                         c.args(["-n", "19"]).arg(&exe);
                         c
                     };
@@ -722,6 +723,56 @@ impl TrayIcon {
     }
 }
 
+/// What to say about downloads without a threat. "Safe" is only said about files ClamAV really
+/// checked to the end; `None` when all of them were deleted or renamed in the meantime.
+fn download_message(
+    files: &[PathBuf],
+    out: &watchers::ScanOutcome,
+) -> Option<(&'static str, String)> {
+    let name = |p: &PathBuf| watchers::file_name(&p.to_string_lossy());
+    let clean: Vec<&PathBuf> = files.iter().filter(|f| out.clean.contains(*f)).collect();
+    let unchecked: Vec<&PathBuf> = files
+        .iter()
+        .filter(|f| out.unchecked.contains(*f))
+        .collect();
+    let advice = "Be careful with it unless you trust where it came from.";
+    match (clean.as_slice(), unchecked.as_slice()) {
+        ([], []) => None,
+        ([one], []) => Some((
+            "Download checked",
+            format!("{} is safe. No threats found.", name(one)),
+        )),
+        (all, []) => Some((
+            "Download checked",
+            format!("{} new files are safe. No threats found.", all.len()),
+        )),
+        ([], [one]) => Some((
+            "Could not check your download",
+            format!(
+                "{} could not be checked completely. It may be too big or not readable. {advice}",
+                name(one)
+            ),
+        )),
+        (ok, [one]) => Some((
+            "Some downloads could not be checked",
+            format!(
+                "{} could not be checked completely. {advice} No threats found in {} other file(s).",
+                name(one),
+                ok.len()
+            ),
+        )),
+        (ok, some) => Some((
+            "Some downloads could not be checked",
+            format!(
+                "{} files could not be checked completely, for example {}. No threats found in {} other file(s).",
+                some.len(),
+                name(some[0]),
+                ok.len()
+            ),
+        )),
+    }
+}
+
 /// Check new files and tell the user the result: always for downloads, only threats for the
 /// other places (see [`watchers::Place::tells_safe`]).
 fn check_arrivals(batch: &[watchers::Arrival]) {
@@ -734,9 +785,9 @@ fn check_arrivals(batch: &[watchers::Arrival]) {
         }
         return;
     }
-    // Clean files are remembered for a re-check with newer definitions (threats are already in
-    // the history).
-    watchers::remember_arrivals(&clean_files(&files, &out), now());
+    // Files without a threat are remembered for a re-check with newer definitions, also those that
+    // couldn't be checked now (threats are already in the history).
+    watchers::remember_arrivals(&files_without_threat(&files, &out), now());
     // Quiet checks (temporary files, the desktop…) can be frequent; they go into the history
     // only when something was found.
     if !loud.is_empty() || !out.threats.is_empty() {
@@ -749,21 +800,16 @@ fn check_arrivals(batch: &[watchers::Arrival]) {
         } else {
             "Download check"
         };
-        watchers::record_scan(kind, targets, files.len() as u64, &out);
+        watchers::record_scan(kind, targets, &out);
     }
     if out.threats.is_empty() {
         if loud.is_empty() {
             return;
         }
-        let body = if loud.len() == 1 {
-            format!(
-                "{} is safe. No threats found.",
-                watchers::file_name(&loud[0].path.to_string_lossy())
-            )
-        } else {
-            format!("{} new files are safe. No threats found.", loud.len())
-        };
-        notify("Download checked", &body);
+        let paths: Vec<PathBuf> = loud.iter().map(|a| a.path.clone()).collect();
+        if let Some((title, body)) = download_message(&paths, &out) {
+            notify(title, &body);
+        }
     } else {
         // Where each dangerous file was found.
         let place_of = |t: &antivirus::Threat| {
@@ -795,10 +841,11 @@ fn check_arrivals(batch: &[watchers::Arrival]) {
 /// Scan new or changed startup items and tell the user about threats, new sign-in programs and
 /// suspicious changes (see [`startup::Change::message`]).
 fn check_startup(changes: &[startup::Change]) {
+    // Scanned by their real location (~/.config may be a link), so that Quarantine and Delete work.
     let files: Vec<PathBuf> = changes
         .iter()
         .filter(|c| c.scannable())
-        .map(|c| c.path.clone())
+        .map(|c| store::real_location(&c.path))
         .collect();
     let out = watchers::scan_files(&files);
     if out.failed.is_none() && !files.is_empty() {
@@ -806,8 +853,8 @@ fn check_startup(changes: &[startup::Change]) {
             .iter()
             .map(|f| f.to_string_lossy().into_owned())
             .collect();
-        watchers::record_scan("Startup check", targets, files.len() as u64, &out);
-        watchers::remember_arrivals(&clean_files(&files, &out), now());
+        watchers::record_scan("Startup check", targets, &out);
+        watchers::remember_arrivals(&files_without_threat(&files, &out), now());
     }
     // At most three notifications at once; the rest are summed up.
     let mut shown = 0;
@@ -816,7 +863,7 @@ fn check_startup(changes: &[startup::Change]) {
         let threat = out
             .threats
             .iter()
-            .find(|t| t.fs_path() == c.path)
+            .find(|t| t.fs_path() == store::real_location(&c.path))
             .map(|t| t.signature.as_str());
         if let Some((title, body)) = c.message(threat) {
             if shown < 3 {
@@ -865,12 +912,7 @@ fn recheck_recent(stamp: i64) {
         return;
     }
     let targets = vec!["Files from the last 7 days".to_string()];
-    watchers::record_scan(
-        "Recheck with new definitions",
-        targets,
-        files.len() as u64,
-        &out,
-    );
+    watchers::record_scan("Recheck with new definitions", targets, &out);
     let names: Vec<String> = out
         .threats
         .iter()
@@ -889,8 +931,8 @@ fn recheck_recent(stamp: i64) {
     poke_tray();
 }
 
-/// The files of a scan that had no threat.
-fn clean_files(files: &[PathBuf], out: &watchers::ScanOutcome) -> Vec<PathBuf> {
+/// The files of a scan in which no threat was found (checked or not).
+fn files_without_threat(files: &[PathBuf], out: &watchers::ScanOutcome) -> Vec<PathBuf> {
     let bad: std::collections::HashSet<PathBuf> = out.threats.iter().map(|t| t.fs_path()).collect();
     files
         .iter()
@@ -923,6 +965,10 @@ fn threat_text(names: &[String]) -> String {
 
 /// Quick-scan a USB drive that was just opened.
 fn check_usb(mount: &std::path::Path) {
+    /// One drive at a time: each ClamAV process can use about 1 GB of memory, so several drives
+    /// plugged in together wait for each other.
+    static ONE_DRIVE: Mutex<()> = Mutex::new(());
+    let _turn = ONE_DRIVE.lock().unwrap_or_else(|e| e.into_inner());
     let label = watchers::drive_label(mount);
     // Let the file manager finish opening the drive first.
     std::thread::sleep(Duration::from_secs(2));
@@ -949,15 +995,24 @@ fn check_usb(mount: &std::path::Path) {
     watchers::record_scan(
         "USB drive scan",
         vec![mount.to_string_lossy().into_owned()],
-        files.len() as u64,
         &out,
     );
-    if out.threats.is_empty() {
+    if out.threats.is_empty() && !out.unchecked.is_empty() {
+        notify(
+            "USB drive only partly checked",
+            &format!(
+                "{} of {} files on \"{label}\" could not be checked completely, for example {}. No threats found in the others. Open only files you trust.",
+                out.unchecked.len(),
+                files.len(),
+                watchers::file_name(&out.unchecked[0].to_string_lossy())
+            ),
+        );
+    } else if out.threats.is_empty() {
         notify(
             "USB drive checked",
             &format!(
                 "\"{label}\" is safe. No threats found in {} files.{}",
-                files.len(),
+                out.clean.len(),
                 if truncated {
                     " To check every file, run a full scan of the drive in Proton Security → Custom scan."
                 } else {
@@ -1035,9 +1090,12 @@ pub fn scheduled_scan_main() -> i32 {
             poke_tray();
             2
         }
-        Some(_) => {
+        Some(r) => {
+            if let Some(why) = &r.problem {
+                notify("The daily quick scan did not finish", why);
+            }
             poke_tray();
-            0
+            i32::from(r.problem.is_some())
         }
         None => 1,
     }
@@ -1054,7 +1112,31 @@ mod tests {
             "&lt;a href=\"http://x\"&gt;Click&lt;/a&gt; &amp; go"
         );
         assert_eq!(notify_text("a\u{1b}b"), "a?b");
+        // Can't be taken for an option by notify-send, gdbus or kdialog.
+        assert!(!notify_text("--category=x.exe is dangerous").starts_with('-'));
         assert_eq!(notify_text(&"x".repeat(500)).chars().count(), 401);
+    }
+
+    #[test]
+    fn safe_is_only_said_about_checked_files() {
+        let (a, b) = (PathBuf::from("/d/a.iso"), PathBuf::from("/d/b.pdf"));
+        let mut out = watchers::ScanOutcome::default();
+        // Both files were deleted meanwhile: say nothing.
+        assert!(download_message(std::slice::from_ref(&a), &out).is_none());
+        // Not checked: never "safe".
+        out.unchecked.push(a.clone());
+        let (title, body) = download_message(std::slice::from_ref(&a), &out).unwrap();
+        assert!(
+            title.contains("Could not") && !body.contains("safe"),
+            "{body}"
+        );
+        // One checked, one not: still not "safe".
+        out.clean.insert(b.clone());
+        let (_, body) = download_message(&[a, b.clone()], &out).unwrap();
+        assert!(body.contains("a.iso") && !body.contains("safe"), "{body}");
+        out.unchecked.clear();
+        let (_, body) = download_message(&[b], &out).unwrap();
+        assert_eq!(body, "b.pdf is safe. No threats found.");
     }
 
     /// Writes the tray icons as PNG when PROTON_ICON_OUT is set (for review).
@@ -1071,7 +1153,7 @@ mod tests {
             assert_eq!(big.data.len(), 64 * 64 * 4);
             if let Some(dir) = std::env::var_os("PROTON_ICON_OUT") {
                 let mut pm = resvg::tiny_skia::Pixmap::new(64, 64).unwrap();
-                for (i, px) in big.data.chunks_exact(4).enumerate() {
+                for (i, px) in big.data.as_chunks::<4>().0.iter().enumerate() {
                     let (a, r, g, b) = (px[0], px[1], px[2], px[3]);
                     pm.pixels_mut()[i] =
                         resvg::tiny_skia::ColorU8::from_rgba(r, g, b, a).premultiply();

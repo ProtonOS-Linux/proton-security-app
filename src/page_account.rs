@@ -10,6 +10,7 @@ use crate::checks::Level;
 use crate::ui::{self, Icon};
 use crate::{AfterAdmin, App};
 use egui::RichText;
+use zeroize::Zeroizing;
 
 /// One "status row": badge + title + explanation + optional button.
 pub fn status_row(ui: &mut egui::Ui, ok: Option<bool>, title: &str, text: &str) {
@@ -394,40 +395,33 @@ pub enum LuksKind {
     ChangePassword,
 }
 
-/// State of the disk password dialog. The typed passwords are wiped when it closes (see the
-/// `Drop` impl).
+/// State of the disk password dialog. The typed passwords are overwritten in memory when it
+/// closes (`Zeroizing`).
 pub struct LuksDialog {
     /// Which dialog.
     pub kind: LuksKind,
     /// The LUKS partition, for example `/dev/nvme0n1p3`.
     pub device: String,
     /// Current disk password, as typed.
-    pub current: String,
+    pub current: Zeroizing<String>,
     /// New password (change password only).
-    pub new1: String,
+    pub new1: Zeroizing<String>,
     /// New password again, to catch typos.
-    pub new2: String,
+    pub new2: Zeroizing<String>,
 }
 
 impl LuksDialog {
     /// An empty dialog for `device`.
     pub fn new(kind: LuksKind, device: &str) -> Self {
+        // Room for a long password from the start: a text that has to grow while typing is moved,
+        // and the old copy would stay in memory.
+        let field = || Zeroizing::new(String::with_capacity(1024));
         Self {
             kind,
             device: device.to_string(),
-            current: String::new(),
-            new1: String::new(),
-            new2: String::new(),
-        }
-    }
-}
-
-impl Drop for LuksDialog {
-    fn drop(&mut self) {
-        // Don't leave passwords lying around in memory longer than needed.
-        for s in [&mut self.current, &mut self.new1, &mut self.new2] {
-            s.clear();
-            s.shrink_to_fit();
+            current: field(),
+            new1: field(),
+            new2: field(),
         }
     }
 }
@@ -489,8 +483,8 @@ impl App {
                     }
                     r.request_focus();
                     let ok = !dlg.current.is_empty()
-                        && (dlg.kind == LuksKind::Recovery || (dlg.new1.chars().count() >= 8 && dlg.new1 == dlg.new2));
-                    if dlg.kind == LuksKind::ChangePassword && !dlg.new2.is_empty() && dlg.new1 != dlg.new2 {
+                        && (dlg.kind == LuksKind::Recovery || (dlg.new1.chars().count() >= 8 && *dlg.new1 == *dlg.new2));
+                    if dlg.kind == LuksKind::ChangePassword && !dlg.new2.is_empty() && *dlg.new1 != *dlg.new2 {
                         ui.colored_label(ui::RED, "The new passwords don't match.");
                     }
                     ui.add_space(8.0);
@@ -512,13 +506,13 @@ impl App {
                 let (cmd, input, after, title) = match dlg.kind {
                     LuksKind::Recovery => (
                         "luks-add-recovery",
-                        format!("{}\n", dlg.current),
+                        Zeroizing::new(format!("{}\n", *dlg.current)),
                         AfterAdmin::RecoveryKey,
                         "Creating a recovery key",
                     ),
                     LuksKind::ChangePassword => (
                         "luks-change-password",
-                        format!("{}\n{}\n", dlg.current, dlg.new1),
+                        Zeroizing::new(format!("{}\n{}\n", *dlg.current, *dlg.new1)),
                         AfterAdmin::RefreshAll,
                         "Changing the disk password",
                     ),
@@ -547,7 +541,12 @@ impl App {
                         .inner_margin(12)
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new(two_lines(&key)).monospace().size(17.0).strong());
+                                // Not selectable, and no Copy button: KDE saves everything that is
+                                // copied in its clipboard history, on disk and unencrypted.
+                                ui.add(
+                                    egui::Label::new(RichText::new(two_lines(&key)).monospace().size(17.0).strong())
+                                        .selectable(false),
+                                );
                             });
                         });
                     ui.add_space(8.0);
@@ -558,17 +557,15 @@ impl App {
                             std::thread::spawn(move || {
                                 let default = crate::report::default_path()
                                     .with_file_name(format!("Recovery-key-{}.txt", crate::report::hostname()));
-                                let r = save_secret_file(&default, &format!(
+                                let text = Zeroizing::new(format!(
                                     "Proton OS disk recovery key\nComputer: {}\nCreated: {}\n\n{}\n\nType this key instead of your disk password when the computer starts.\n",
                                     crate::report::hostname(),
                                     chrono::Local::now().format("%B %-d, %Y"),
-                                    k
+                                    *k
                                 ));
+                                let r = save_secret_file(&default, &text);
                                 *slot.lock().unwrap() = Some(r);
                             });
-                        }
-                        if ui::button(ui, "Copy").clicked() {
-                            ui.ctx().copy_text(key.clone());
                         }
                         if ui::button(ui, "I saved it").clicked() {
                             done = true;
@@ -596,7 +593,8 @@ pub fn save_secret_file(
     content: &str,
 ) -> Result<std::path::PathBuf, String> {
     let path = choose_save_path(default, "*.txt")?;
-    write_private(&path, content.as_bytes())?;
+    crate::store::write_private(&path, content.as_bytes())
+        .map_err(|e| format!("Could not save: {e}"))?;
     Ok(path)
 }
 
@@ -626,21 +624,6 @@ pub fn choose_save_path(
     } else {
         Ok(default.to_path_buf())
     }
-}
-
-/// Write a file only the user can read (mode 600), for recovery keys and header backups.
-pub fn write_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| format!("Could not save: {e}"))?;
-    f.write_all(data)
-        .map_err(|e| format!("Could not save: {e}"))
 }
 
 /// "a-b-c-d-e-f-g-h" -> "a-b-c-d-\ne-f-g-h" so the key never wraps mid-group.
