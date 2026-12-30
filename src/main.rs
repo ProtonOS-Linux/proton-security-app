@@ -27,6 +27,7 @@ mod restore;
 mod risk;
 mod settings;
 mod startup;
+mod store;
 mod sys;
 mod tray;
 mod ui;
@@ -274,7 +275,7 @@ pub struct App {
     /// Disk password dialog (recovery key / change password), while open.
     pub luks_dialog: Option<page_account::LuksDialog>,
     /// A new recovery key to show once; cleared when its window closes.
-    pub recovery_key: Option<String>,
+    pub recovery_key: Option<zeroize::Zeroizing<String>>,
     /// Result of saving a recovery key or header backup to a file (done on another thread).
     pub file_saved: Shared<Option<Result<PathBuf, String>>>,
     /// The "Restart your computer?" dialog is open.
@@ -403,7 +404,9 @@ impl App {
             luks_dialog: None,
             // Debug builds only: show the recovery key window for testing.
             recovery_key: if cfg!(debug_assertions) {
-                std::env::var("PROTON_SECURITY_DEMO_RECOVERY_KEY").ok()
+                std::env::var("PROTON_SECURITY_DEMO_RECOVERY_KEY")
+                    .ok()
+                    .map(zeroize::Zeroizing::new)
             } else {
                 None
             },
@@ -519,7 +522,7 @@ impl App {
         ctx: &egui::Context,
         title: &str,
         args: &[&str],
-        input: String,
+        input: zeroize::Zeroizing<String>,
         after: AfterAdmin,
         visible: bool,
     ) {
@@ -729,7 +732,8 @@ impl App {
                 (
                     t.state(),
                     *after,
-                    t.stdout.lock().unwrap().clone(),
+                    // May hold a recovery key: overwritten in memory after use.
+                    zeroize::Zeroizing::new(t.stdout.lock().unwrap().clone()),
                     t.visible,
                 )
             });
@@ -771,11 +775,11 @@ impl App {
                         self.recovery_key = stdout
                             .lines()
                             .find_map(|l| l.strip_prefix(admin::SECRET_PREFIX))
-                            .map(|k| k.trim().to_string());
+                            .map(|k| zeroize::Zeroizing::new(k.trim().to_string()));
                     }
                     // Don't keep the key in the task's buffer.
                     if let Some((t, _)) = &self.admin {
-                        t.stdout.lock().unwrap().clear();
+                        zeroize::Zeroize::zeroize(&mut *t.stdout.lock().unwrap());
                     }
                 }
                 AfterAdmin::HeaderBackup => {
@@ -1330,12 +1334,9 @@ static INSTANCE_LISTENER: std::sync::Mutex<Option<std::os::unix::net::UnixListen
 /// Filled by the socket server, read by [`App::poll`].
 static REQUESTED_PAGE: std::sync::LazyLock<PageRequest> = std::sync::LazyLock::new(|| shared(None));
 
-/// `$XDG_RUNTIME_DIR/proton-security.sock` (private to the user).
+/// `proton-security.sock` in the user's private runtime folder.
 fn socket_path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("proton-security.sock")
+    sys::runtime_dir().join("proton-security.sock")
 }
 
 /// If a window is already open, ask it to come to the front and return true.

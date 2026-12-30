@@ -3,7 +3,7 @@
 
 //! Per-user settings in ~/.config/proton-security/settings.json.
 
-use crate::sys;
+use crate::{store, sys};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -61,29 +61,13 @@ pub fn path() -> PathBuf {
 
 /// Read the settings. A missing or damaged file gives the defaults, never an error.
 pub fn load() -> Settings {
-    sys::read(path())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-/// Write the settings. The file is written to a temporary name and then renamed, so the app and
-/// the tray (two processes) never see a half-written file.
-pub fn save(s: &Settings) {
-    let p = path();
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    if let Ok(t) = serde_json::to_string_pretty(s) {
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, t).is_ok() {
-            let _ = std::fs::rename(tmp, p);
-        }
-    }
+    store::read_json(&path())
 }
 
 /// Load, change and save in one step, for example `settings::update(|s| s.daily_scan = false)`.
+/// The app and the tray (two processes) take turns, so neither undoes the other's change.
 pub fn update(f: impl FnOnce(&mut Settings)) {
-    let mut s = load();
-    f(&mut s);
-    save(&s);
+    if let Err(e) = store::update_json(&path(), f) {
+        eprintln!("Could not save the settings: {e}");
+    }
 }

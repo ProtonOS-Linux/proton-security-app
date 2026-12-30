@@ -17,41 +17,44 @@ pub fn shared<T>(v: T) -> Shared<T> {
     Arc::new(Mutex::new(v))
 }
 
-/// Directories searched for executables. Normal users on Debian do not have
-/// the sbin directories in PATH, but tools like ufw and modprobe live there.
-fn search_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    for d in [
-        "/usr/local/sbin",
-        "/usr/local/bin",
-        "/usr/sbin",
-        "/usr/bin",
-        "/sbin",
-        "/bin",
-    ] {
-        let p = PathBuf::from(d);
-        if !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    }
-    dirs
-}
+/// Folders searched for the system tools this app runs. Only folders that just an administrator
+/// can change: the user's own `$PATH` often starts with `~/.local/bin`, where any program could
+/// leave a fake `clamscan` (that finds nothing) or `pkexec` (that reads the disk password).
+const TOOL_DIRS: [&str; 6] = [
+    "/usr/bin",
+    "/usr/sbin",
+    "/bin",
+    "/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+];
 
-/// Find an executable by name in [`search_dirs`]. Returns its full path, or `None` if it isn't
+/// Find a system tool by name in [`TOOL_DIRS`]. Returns its full path, or `None` if it isn't
 /// installed.
 pub fn which(name: &str) -> Option<PathBuf> {
-    search_dirs()
-        .into_iter()
-        .map(|d| d.join(name))
+    // Debug builds only: stand-ins for tests.
+    #[cfg(debug_assertions)]
+    if let Some(d) = std::env::var_os("PROTON_SECURITY_TOOLS") {
+        let p = PathBuf::from(d).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    TOOL_DIRS
+        .iter()
+        .map(|d| Path::new(d).join(name))
         .find(|p| p.is_file())
+}
+
+/// Full path of a system tool, for `Command::new`. A tool that isn't installed gives a path that
+/// doesn't exist, so starting it fails; the name is never looked up anywhere else.
+pub fn tool(name: &str) -> PathBuf {
+    which(name).unwrap_or_else(|| Path::new("/usr/bin").join(name))
 }
 
 /// Run a command with a C locale. Returns (success, stdout, stderr).
 pub fn run_full(cmd: &str, args: &[&str]) -> Option<(bool, String, String)> {
-    let path = which(cmd).unwrap_or_else(|| PathBuf::from(cmd));
-    let out = Command::new(path)
+    let out = Command::new(tool(cmd))
         .args(args)
         .env("LC_ALL", "C")
         .env("LANG", "C")
@@ -171,6 +174,22 @@ pub fn data_dir() -> PathBuf {
     let d = base.join("proton-security");
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+/// Private folder for the lock, socket and marker files: `$XDG_RUNTIME_DIR` (`/run/user/<uid>`),
+/// or `~/.cache/proton-security` when that isn't set or isn't private. Never the shared `/tmp`,
+/// where another account could create the files first and so switch off background protection.
+pub fn runtime_dir() -> PathBuf {
+    use std::os::unix::fs::MetadataExt;
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|d| {
+            d.is_absolute()
+                && std::fs::metadata(d).is_ok_and(|m| {
+                    m.is_dir() && m.uid() == crate::watchers::my_uid() && m.mode() & 0o077 == 0
+                })
+        })
+        .unwrap_or_else(crate::antivirus::private_dir)
 }
 
 /// Filesystem type mounted at `/`.

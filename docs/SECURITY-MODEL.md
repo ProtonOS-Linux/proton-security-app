@@ -13,8 +13,9 @@ rights, and lists every privileged command. If you find something that doesn't m
 - The only code that runs as root is [`packaging/proton-security-helper`](../packaging/proton-security-helper), a
   short Bash script that accepts a fixed list of commands and validates every argument. It is installed under two
   names: everyday fixes may reuse a recently typed password; commands that **lower protection** always ask again.
-- Passwords never appear on a command line. Secrets are kept out of logs and are wiped from memory and disk
-  after use.
+- Passwords never appear on a command line. Secrets are kept out of logs, and are overwritten in memory and on
+  disk after use as far as the app controls it (see [Secrets](#secrets)).
+- System tools (`pkexec`, `clamscan`…) are only started from system folders, never from the user's `$PATH`.
 
 ## Who runs what
 
@@ -168,9 +169,19 @@ names were split in two and never scanned by the background checks (finding 2). 
 3. A result line is only accepted for an absolute, plain path. Background scans also require it to be one of the
    files they sent; manual scans require it to be an existing regular file.
 4. Quarantine and Delete refuse anything that isn't an absolute path to a regular file, and never follow a
-   symlink. Unusual names are shown with visible symbols (a line break as `⏎`).
+   symlink, in the file name or in any folder before it. Scans record the real location (links resolved before
+   the scan). To act on a file, `store::Located` opens each folder one by one, refusing links, and works inside
+   the opened folder, so another account can't swap a folder in `/tmp` for a link to the user's documents.
+   Restoring never overwrites a file. Unusual names are shown with visible symbols (a line break as `⏎`).
 5. A file the user can't move (another account's file in `/tmp`) is reported as such ("ask an administrator"); a
    failed move never leaves a copy of the dangerous file in the quarantine folder.
+
+6. **"Safe" means ClamAV said so.** Every file sent must get an answer. Files without one (no access, ClamAV was
+   killed) and files over ClamAV's limits are counted as "could not be checked", and the user is told. `clamscan`
+   runs with a 2 GB limit and reports when it hits a limit; files over 20 MB never go to the ClamAV daemon, which
+   silently answers "OK" above its own limit (25 MB on Debian). A scan that stops early is recorded as "Did not
+   finish" and doesn't count as a recent scan. Archives that the daemon unpacks beyond its own limits are not
+   reported by it.
 
 `antivirus::safe_scan_tests` replays the original proof of concept against the real scan code and ClamAV.
 
@@ -221,10 +232,13 @@ characters before every notification (audit finding 5).
 
 - **Disk passwords** are typed in the window, sent to the helper on standard input, written to files only inside
   the private temp folder, and passed to `cryptsetup` as key files. The temp folder is shredded when the helper
-  exits, even on errors. The window clears its password fields when the dialog closes.
+  exits, even on errors. The window overwrites its password fields and the text it sent when the dialog closes
+  (`zeroize`). This is best effort: the window toolkit and the operating system may hold copies the app can't
+  reach.
 - **Recovery keys** come back on a line starting with `RECOVERY-KEY:`. The app shows that line in its own window
   only; the task log shows "(The recovery key is shown in its own window.)" instead, and the output buffer is
-  cleared afterwards. Saving the key writes a file with mode 600.
+  overwritten afterwards. Saving the key writes a new file with mode 600, also when it replaces an older file. The
+  key can't be copied to the clipboard, because KDE keeps a clipboard history on disk.
 - Random digits for recovery keys come from Bash's `$SRANDOM` (the kernel's random generator).
 
 ## Data the app keeps
@@ -245,6 +259,8 @@ not present in release builds; you can check with
 
 ## Limits
 
+- Quarantined files are locked (mode 000) but still belong to the user, so a program running as the user could
+  unlock them. An antivirus without root can't prevent that.
 - ClamAV scans on demand (daily, new files, startup items, USB drives, manual). It is not real-time (on-access)
   protection: the tray notices new files within about 10 seconds, so a file opened instantly can run before it
   is checked. Folders other than those listed in [CHECKS.md](CHECKS.md) (for example Documents) are covered by

@@ -82,13 +82,18 @@ company policy forces it):
   first and whatever their size, then other files up to 100 MB, skipping photos, music and videos. Notifications
   at the start and with the result.
 
-When ClamAV can't run at all (no virus definitions, a damaged database), a manual scan says so ("Quick scan
-could not run. The virus definitions are missing…") instead of "no threats found in 0 files", and that scan
-doesn't count as a recent scan.
+When ClamAV can't run at all (no virus definitions, a damaged database) or stops early (for example, no memory
+left), a manual scan says so ("Quick scan did not finish. The virus definitions are missing…") instead of "no
+threats found in 0 files", and that scan doesn't count as a recent scan. Only quick, full and daily scans count as
+"the last scan": a checked download or USB drive says nothing about the rest of the computer.
+
+Files that got no clear answer (no access, over 2 GB, or an archive that unpacks to more than that) are counted
+as "could not be checked", and are never called safe.
 
 Background scans run ClamAV at low CPU priority (`nice 15`) and the lowest normal disk priority (`ionice -c2 -n7`);
-re-checks at idle priority (`nice 19`, `ionice -c3`). With `clamscan`, files up to 2 GB are scanned (at most 512 MB
-of each); with the ClamAV daemon, its own limits in `/etc/clamav/clamd.conf` apply.
+re-checks at idle priority (`nice 19`, `ionice -c3`). Files up to 2 GB are
+scanned. With the ClamAV daemon, files over 20 MB still go to `clamscan`, because the daemon skips big files
+without saying so.
 
 All scans are recorded in the protection history (kept 30 days; scans with unhandled threats are kept until
 handled).

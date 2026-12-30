@@ -1,5 +1,6 @@
 # Checks every push and pull request: formatting, lints, tests, documentation,
-# shell scripts, and that the Debian package builds.
+# shell scripts, known vulnerabilities in libraries, and that the Debian package builds.
+# Actions are pinned to exact commits (a tag can be moved); Dependabot proposes updates.
 name: CI
 
 on:
@@ -25,27 +26,42 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git shellcheck
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Lints use a fixed Rust version, so a new Rust release (with new lints) never breaks CI
       # by surprise. Update it on purpose, fixing any new warnings in the same change.
-      - uses: dtolnay/rust-toolchain@1.97
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.97"
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Formatting
         run: cargo fmt --check
       - name: Lints
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Unit tests
-        run: cargo test
+        run: cargo test --locked
       - name: Documentation
-        run: cargo doc --no-deps --document-private-items
+        run: cargo doc --locked --no-deps --document-private-items
         env:
           RUSTDOCFLAGS: -D warnings
       - name: Shell scripts
         run: |
           bash -n packaging/proton-security-helper
           shellcheck -S warning packaging/proton-security-helper debian/preinst debian/postinst debian/prerm debian/postrm
+
+  audit:
+    name: Known vulnerabilities in libraries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "stable"
+      # Compares Cargo.lock with the RustSec advisory database (https://rustsec.org). Fails on a
+      # known vulnerability; "unmaintained" notices are only shown.
+      - run: |
+          cargo install cargo-audit --version 0.23.0 --locked
+          cargo audit
 
   msrv:
     name: Minimum Rust version (1.95)
@@ -56,10 +72,12 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.95"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo check --locked --all-targets
 
   deb:
     name: Debian package
@@ -71,22 +89,24 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential pkg-config curl ca-certificates git appstream desktop-file-utils
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "stable"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Validate metadata
         run: |
           appstreamcli validate --no-net packaging/org.protonos.ProtonSecurity.metainfo.xml
           desktop-file-validate packaging/proton-security.desktop packaging/proton-security-tray.desktop
       - name: Build the package
         run: |
-          cargo install cargo-deb --locked
-          cargo deb
+          cargo install cargo-deb --version 3.8.0 --locked
+          cargo deb --locked
       - name: Show the package
         run: |
           dpkg-deb --info target/debian/*.deb
           dpkg-deb --contents target/debian/*.deb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: proton-security-deb
           path: target/debian/*.deb
