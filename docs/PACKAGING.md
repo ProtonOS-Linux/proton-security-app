@@ -7,7 +7,7 @@ The package description, dependencies and file list are in the `[package.metadat
 ## Build the package
 
 ```bash
-cargo install cargo-deb
+cargo install cargo-deb --locked
 cargo deb            # builds the release binary, then target/debian/proton-security_<version>-1_amd64.deb
 ```
 
@@ -31,7 +31,7 @@ appstreamcli validate --no-net packaging/org.protonos.ProtonSecurity.metainfo.xm
 | `/etc/xdg/autostart/proton-security-tray.desktop` | `packaging/` | Starts the tray at login (a conffile: admins may edit or disable it) |
 | `/usr/share/metainfo/org.protonos.ProtonSecurity.metainfo.xml` | `packaging/` | AppStream data, so KDE Discover lists the app |
 | `/usr/share/icons/hicolor/{scalable,256x256}/apps/proton-security.{svg,png}` | `assets/` | App icon |
-| `/usr/share/doc/proton-security/` | `README.md`, `packaging/policy.conf.example` | Documentation and the policy example |
+| `/usr/share/doc/proton-security/` | `README.md`, `CHANGELOG.md`, `packaging/policy.conf.example` | Documentation and the policy example |
 
 ### Dependencies
 
@@ -91,9 +91,9 @@ User data lives in each user's home folder, so nothing personal ends up in the I
 4. Run the checks from [DEVELOPMENT.md](DEVELOPMENT.md#before-you-send-a-change) and `cargo deb`; test an
    upgrade from the previous `.deb`.
 5. Commit and push to `main`, then publish the release, either way:
-   - **On GitHub's website:** *Releases → Draft a new release*, type the tag (`v0.4.8`) and choose
+   - **On GitHub's website:** *Releases → Draft a new release*, type the tag (`v0.4.11`) and choose
      *Create new tag on publish*, target `main`, then *Publish release*;
-   - **or from a terminal:** `git tag v0.4.8 && git push origin v0.4.8`.
+   - **or from a terminal:** `git tag v0.4.11 && git push origin v0.4.11`.
 
 The [release workflow](../.github/workflows/release.yml) then builds the `.deb` from that tag (it checks the tag
 matches the version in `Cargo.toml`) and attaches it to the release with its SHA-256 checksum and the notes from

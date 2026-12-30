@@ -107,7 +107,8 @@ Passwords (disk encryption) go to the helper's **standard input**, never its com
 
 ### One window only
 
-The first window listens on a Unix socket, `$XDG_RUNTIME_DIR/proton-security.sock`. Starting the app again
+The first window listens on a Unix socket, `$XDG_RUNTIME_DIR/proton-security.sock` (or in
+`~/.cache/proton-security` when there is no private runtime folder; never in `/tmp`). Starting the app again
 (menu, tray click, `--firewall`…) connects to that socket, sends the page flag, and exits; the running window
 comes to the front and switches page.
 
@@ -128,9 +129,10 @@ the space available and chooses how many detail lines fit (`page_home::tile_styl
    ones first. Files found while a scan runs wait in a queue.
 3. **Startup places** (every 30 seconds): new or changed sign-in programs, user services, KDE scripts, shell
    startup files, personal programs and shortcuts are scanned and reported (see `startup.rs`).
-4. **New virus definitions** (looked at every 10 minutes): the last week's clean new files are scanned again at
+4. **New virus definitions** (looked at every 10 minutes): the last week's new files without a threat are scanned again at
    idle priority, at most every 4 hours.
-5. **Opened USB drives**: new mount points under `/media` or `/run/media` are scanned on a thread.
+5. **Opened USB drives**: new mount points under `/media` or `/run/media` are scanned on a thread, one drive at a
+   time.
 6. **Re-check** when something changed (see below), and update the icon, tooltip and menu.
 7. **Daily quick scan** when due (runs `proton-security --scheduled-scan` at idle priority).
 
@@ -160,16 +162,19 @@ Written by the app and the tray (as the user):
 |---|---|
 | `~/.config/proton-security/settings.json` | Settings: daily scan, new file/startup/USB scanning, USB alerts, firewall rules added, backup choice |
 | `~/.local/share/proton-security/scan-history.json` | Protection history (30 days) |
-| `~/.local/share/proton-security/recent-arrivals.json` | Clean files from the last 7 days and the definitions date, for the re-check after updates (mode 600) |
+| `~/.local/share/proton-security/recent-arrivals.json` | Files without a threat from the last 7 days and the definitions date, for the re-check after updates (mode 600) |
 | `~/.local/share/proton-security/startup-baseline.json` | What the startup places looked like: sizes, dates, link targets and line hashes, no file contents (mode 600) |
 | `~/.local/share/proton-security/quarantine/` | Quarantined files (folder mode 700, files mode 000) and `index.json` |
+| `*.lock` next to the settings, history and quarantine list | Empty files that make the window and the tray take turns when saving |
+| `*.damaged` | A settings file or list that could not be read, kept aside instead of being overwritten |
 | `~/.cache/proton-security/scan-list-*.txt` | The list of files given to ClamAV during a scan (folder mode 700, file mode 600), deleted afterwards |
 | `~/Documents/Proton-Security-Report-*.html` | Exported reports (where you choose) |
 | `~/.config/kscreenlockerrc` | Changed by *Turn on screen lock* |
 | `~/.local/share/flatpak/overrides/` | Changed by the App permissions page (`flatpak override --user`) |
 | `$XDG_RUNTIME_DIR/proton-security.sock`, `*.lock`, `proton-security.changed` | Single instance, tray lock, "re-check now" marker |
 
-Files are written to a temporary name and renamed, because the window and the tray may write at the same time.
+Files are written to a temporary name and renamed, readable only by the user. The window and the tray may write at
+the same time, so shared lists are changed under a lock (`store::update_json`).
 
 Written by the helper (as root, only when you confirm an action): see the
 [helper commands](SECURITY-MODEL.md#helper-commands); for example `/etc/apt/apt.conf.d/20auto-upgrades`,
@@ -188,6 +193,7 @@ Read only: `/etc/proton-security/policy.conf` (the [company policy](POLICY.md)).
 | `chrono` | Dates in logs, history and the report |
 | `libc` | Open flags (`O_NOFOLLOW`) for scanning files safely |
 | `walkdir` | Walking folders (scans, Downloads, USB drives) |
+| `zeroize` | Overwriting disk passwords and recovery keys in memory after use |
 | `flate2` | Reading rotated (gzip) apt history logs |
 
 Everything else is done with the Rust standard library and the system's own tools.

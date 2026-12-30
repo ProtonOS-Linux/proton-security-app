@@ -39,6 +39,7 @@ cargo test                                   # unit tests
 cargo doc --no-deps --document-private-items # docs must build without warnings
 bash -n packaging/proton-security-helper     # helper syntax
 shellcheck packaging/proton-security-helper debian/*   # if you have shellcheck
+cargo audit                                  # known vulnerabilities in libraries (cargo install cargo-audit --locked)
 ```
 
 The same commands run in CI on every push and pull request
@@ -57,14 +58,15 @@ installed tools:
 | `firewall.rs` | `/proc/net` hex addresses (IPv4/IPv6, non-hex refused), UFW kernel log lines, odd log fields dropped |
 | `health.rs` | Kernel version comparison, `udisksctl dump` parsing, NVMe media errors |
 | `account.rs` | KDE ini read/write round trip, line breaks refused, symlinked configs kept, PowerDevil inhibitions (busctl and gdbus formats, escaped quotes), user name from the real user ID |
-| `antivirus.rs` | History keeps 30 days and scans with open threats; scan result parsing only accepts absolute plain paths; unusual file names; Quarantine/Delete refuse incomplete paths; **end-to-end replay of the crafted-file-name attack** against ClamAV (skipped when ClamAV isn't installed) |
+| `antivirus.rs` | History keeps 30 days and scans with open threats; scan result parsing only accepts absolute plain paths; unusual file names; Quarantine/Delete refuse incomplete paths; only quick and full scans count as the last scan; a scan that stops early says so, many warnings don't stop one; a folder swapped for a link can't redirect Delete or Quarantine; **end-to-end replay of the crafted-file-name attack** against ClamAV (skipped when ClamAV isn't installed) |
 | `admin.rs` | The protected command list matches the helper script; commands go to the right entry point; recovery keys never reach the log |
-| `watchers.rs` | `/proc/mounts` parsing (escaped spaces), USB quick-scan file selection (risky first, programs disguised as photos), saved path encoding, recent-files expiry |
+| `store.rs` | Private files (also over an existing one), changes made at the same time, damaged lists kept aside, links in a path refused, moves never replace a file |
+| `watchers.rs` | Only files ClamAV answered for count as clean; `/proc/mounts` parsing (escaped spaces), USB quick-scan file selection (risky first, programs disguised as photos), saved path encoding, recent-files expiry |
 | `risk.rs` | Risky names and content, suspicious startup lines (and ordinary ones that must stay quiet), stable line hash |
-| `startup.rs` | New sign-in program and suspicious `.bashrc` line reported; installer lines, scripts and switched-off programs stay quiet; the saved baseline survives a restart; `.desktop`/unit parsing |
+| `startup.rs` | New sign-in program and suspicious `.bashrc` line reported; installer lines, scripts and switched-off programs stay quiet, switching one on is reported; only our own tray entry is ignored; the saved baseline survives a restart; `.desktop`/unit parsing |
 | `appperms.rs` | Flatpak permissions plus override layers (system, user), app ID checks |
 | `policy.rs` | Policy file parsing |
-| `tray.rs` | Tray icons render; notification text is escaped |
+| `tray.rs` | Tray icons render; notification text is escaped and can't be taken for an option; "safe" is only said about checked files |
 | `checks.rs` | The change fingerprint is stable and cheap |
 
 New parsing code should come with a test that feeds it real sample output.
@@ -79,6 +81,7 @@ builds (`#[cfg(debug_assertions)]`).
 |---|---|---|
 | `PROTON_SECURITY_THEME` | `light` / `dark` | Forces a theme (also works in release builds) |
 | `PROTON_SECURITY_POLICY` | path | Reads the company policy from this file instead of `/etc/proton-security/policy.conf` |
+| `PROTON_SECURITY_TOOLS` | folder | Looks for system tools (`clamscan`, `systemctl`…) here first, for stand-ins. Otherwise only system folders are searched, never `$PATH` |
 | `PROTON_SECURITY_HELPER` | path | Runs this helper script with pkexec instead of the installed one (protected commands use the path plus `-protected`; make that a symlink to the script) |
 | `PROTON_SECURITY_FAKE_ROOTFS` | `btrfs` | Pretends `/` is Btrfs (System restore) |
 | `PROTON_SECURITY_FAKE_LUKS` | e.g. `/dev/nvme0n1p3` | Pretends the system drive is encrypted on that partition (shows the encryption buttons) |

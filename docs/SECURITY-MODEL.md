@@ -207,6 +207,20 @@ still asks for the password for any other program), shell injection through help
 `eval`, every argument validated and quoted), and "fixing" `luks-header-backup` by preparing the file as root
 and moving it into the user's folder: that is the pattern that was vulnerable before 0.4.7 (audit finding 3).
 
+### Full code review (0.4.11)
+
+A review of all the code before 0.4.11 led to rules that hold everywhere now:
+
+- "Safe" and "No threats" are only said about files ClamAV answered for.
+- Acting on a file means acting on exactly that file (`store::Located`), and saving means a new private file and a
+  rename (`store::write_private`).
+- Lists used by both the window and the tray change under a lock (`store::update_json`).
+- Tools are started by their full path from system folders.
+
+The [changelog](../CHANGELOG.md) lists every fix. Known and accepted for now: *Turn on* the firewall allows local
+discovery (mDNS, 5353/udp) on every network, and *Turn off automatic sign-in* may edit a file that belongs to the
+SDDM package, which an update of that package can bring back (the tile then turns yellow again).
+
 ### Shared temporary folders
 
 `/tmp` and `/dev/shm` are shared by every account, so the new file check only looks at files directly in them
@@ -253,7 +267,7 @@ access only happens through the system tools it starts on request (apt, freshcla
 ## Test hooks
 
 Debug builds read a few environment variables (`PROTON_SECURITY_FAKE_*`, `…_DEMO_*`, `…_NOTIFY_LOG`,
-`…_POLICY`, `…_HELPER`) that fake system state for testing. All of them are behind `cfg(debug_assertions)` and are
+`…_POLICY`, `…_HELPER`, `…_TOOLS`) that fake system state for testing. All of them are behind `cfg(debug_assertions)` and are
 not present in release builds; you can check with
 `strings /usr/bin/proton-security | grep PROTON_SECURITY_` (only `PROTON_SECURITY_THEME` appears).
 

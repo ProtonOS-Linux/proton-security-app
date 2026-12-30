@@ -23,7 +23,7 @@ Data: [`src/antivirus.rs`](../src/antivirus.rs)
 | ClamAV (`clamscan`) is installed | |
 | Virus definitions update automatically | `clamav-freshclam.service` running **and** enabled |
 | Virus definitions are recent | at most **7 days** old (`DEFS_STALE_DAYS`) |
-| A scan finished recently | within **14 days** (`SCAN_STALE_DAYS`); any scan counts, including the daily one |
+| A scan finished recently | within **14 days** (`SCAN_STALE_DAYS`); quick, full and daily scans count, checks of a single download, USB drive or folder don't |
 | No threat is waiting for a decision | every threat was quarantined, deleted or allowed |
 
 Buttons: **Install ClamAV** (admin, `install-clamav`) · **See threats** · **Turn on** automatic definition
@@ -33,13 +33,14 @@ Background protection, run by the tray (each can be switched off on the page or 
 company policy forces it):
 
 - **Daily quick scan**: once every 24 hours, at least 10 minutes after login, at the lowest CPU and disk
-  priority, and not on battery below 30%. Notifies only when a threat is found.
+  priority, and not on battery below 30%. A checked download or USB drive doesn't postpone it. Notifies when a
+  threat is found or the scan could not finish.
 - **New file check** (setting *Scan new files…*, policy key `scan_downloads`): new files are scanned once they
   stop growing, in every place files arrive:
 
   | Place | Looks at | You are told |
   |---|---|---|
-  | Downloads (`xdg-user-dir DOWNLOAD`) and its direct subfolders | every file | either way ("… is safe" / "Threat found") |
+  | Downloads (`xdg-user-dir DOWNLOAD`) and its direct subfolders | every file | either way ("… is safe" / "Threat found" / "Could not check your download") |
   | Flatpak apps' own `~/.var/app/<app>/Downloads` | every file | either way |
   | The desktop (`xdg-user-dir DESKTOP`) | every file | only threats |
   | `/tmp/mozilla_<user>0` (files opened from Firefox or Thunderbird without saving) | every file | only threats |
@@ -54,7 +55,7 @@ company policy forces it):
   .iso .img .cab`), by content (the first bytes of a Linux or Windows program, a script, PDF, Office document or
   archive, so a program renamed `photo.jpg` still counts), or by the executable bit (not on USB drives, where
   FAT/exFAT/NTFS often mark every file as runnable).
-- **Re-check after a definition update**: clean files from the new file, startup and download checks are
+- **Re-check after a definition update**: files without a threat from the new file, startup and download checks are
   remembered for 7 days (at most 2000). When the files in `/var/lib/clamav` change, at most once every 4 hours,
   at least 10 minutes after login and not on battery below 30%, they are scanned again at idle CPU and disk
   priority. You hear about it only if a threat is found (then it is also in the history).
@@ -73,14 +74,16 @@ company policy forces it):
   | `~/.local/bin` (personal programs) | a new script looks suspicious |
   | `~/.local/share/applications` (app shortcuts) | a shortcut runs something suspicious |
 
-  and always when ClamAV finds a threat. "Suspicious" means downloading (`curl`, `wget`), decoding hidden text
+  and always when ClamAV finds a threat. Switching a switched-off sign-in program on again counts as adding it.
+  Only Proton Security's own tray entry (exactly `proton-security --tray`) is never reported. "Suspicious" means downloading (`curl`, `wget`), decoding hidden text
   (`base64 -d`), opening network connections (`/dev/tcp/`, `nc -e`, `socat`), running inline Python/Perl, piping
   text into a shell (`| sh`), running from `/tmp`, `/dev/shm`, Downloads, `~/.cache` or `~/.config`, `LD_PRELOAD`,
   or replacing `sudo`/`su` with an alias. Ordinary installer lines (`. "$HOME/.cargo/env"`, `export PATH=…`) stay
   quiet.
 - **USB drive check**: a drive opened under `/media` or `/run/media` is scanned, up to 3000 files: risky files
   first and whatever their size, then other files up to 100 MB, skipping photos, music and videos. Notifications
-  at the start and with the result.
+  at the start and with the result, including files that could not be checked. Several drives are checked one
+  after the other.
 
 When ClamAV can't run at all (no virus definitions, a damaged database) or stops early (for example, no memory
 left), a manual scan says so ("Quick scan did not finish. The virus definitions are missing…") instead of "no

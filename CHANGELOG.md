@@ -316,6 +316,7 @@ First version: Security at a glance with five checks (antivirus, security update
 system restore), a ClamAV front end with quick / full / custom scans, a Snapper restore point list and a device
 manager.
 
+[0.4.11]: https://github.com/ProtonOS-Linux/proton-security-app/releases/tag/v0.4.11
 [0.4.10]: https://github.com/ProtonOS-Linux/proton-security-app/releases/tag/v0.4.10
 [0.4.9]: https://github.com/ProtonOS-Linux/proton-security-app/releases/tag/v0.4.9
 [0.4.8]: https://github.com/ProtonOS-Linux/proton-security-app/releases/tag/v0.4.8
